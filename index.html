@@ -1,0 +1,1161 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<meta name="theme-color" content="#13343b" />
+<link rel="manifest" href="./manifest.json" />
+<title>カセット照合チェッカー（簡易版）</title>
+
+<!--
+  ============================================================
+  カセット照合チェッカー 簡易版 v2.0（ラベル側マスタ方式）
+  ------------------------------------------------------------
+  v1.0 からの主な変更点:
+
+  【A】偽NG対策: マスタをカセットラベル側に持たせる
+    日本のGS1では、調剤包装単位（PTP等）と販売包装単位（バラ瓶等）は
+    「別の共通商品コード」が付番される（厚労省 実施要項）。
+    → 発注マスタ由来のGTIN（販売包装単位）だけをラベルにすると、
+      PTPから読んだ薬は構造的に不一致＝偽NGになる。
+    → 本版ではカセットQRに「その薬の有効なGTINを複数（最大8件）」
+      格納し、① の薬GTINが「リストに含まれるか」で照合する。
+      ラベルの新規作成・差分修正（読み込み→追加/削除→再生成）は
+      本アプリ内で完結する（通信不要・端末のみ）。
+
+  【B】二度読み対策の構造化: シンボロジー分離
+    ① 薬フェーズ  … GS1 DataBar系 / DataMatrix のみ受理
+    ② カセットフェーズ … QRコード のみ受理
+    → ①の薬をもう一度読んでも②では受理されない（原理的に排除）。
+      v1.0 の中間確認（薬をどけるボタン）と開始直後ロックは
+      多重防御として存続。
+
+  【C】試験運用対応: 照合ログ（端末内のみ・患者情報なし）
+    照合結果を localStorage に記録（最大2000件・古い順に破棄）。
+    NG表示時はワンタップ分類（ちがう薬だった / 誤判定かも / わからない）
+    を求め、真のNG捕捉数と偽NG率を同じログから算出可能にする。
+    CSVエクスポート・全消去は「記録」画面から。
+
+  【D】配布形態: Webリンク配布（GitHub Pages等）前提
+    - zxing-wasm / QR生成ライブラリは vendor/ に同梱（CDN非依存）
+    - Service Worker で全アセットを事前キャッシュ
+      → 初回ロード後は Wifi 瞬断でも動作継続、ホーム画面追加可
+    - 通信は初回ロード（とキャッシュ更新）のみ。照合データは送信しない。
+
+  カセットQRフォーマット:
+    新: CAS2|<名前(URIエンコード)>|<GTIN14>,<GTIN14>,...
+    旧: CASSETTE|<ID>|<GTIN>          … 互換読取のみ
+    素: GTIN/JAN単体のQR              … 1件リストとして互換読取
+
+  使用ライブラリ（vendor/ に同梱 / いずれもMIT）:
+    zxing-wasm@1.3.4 … GS1 DataBar Limited / DataMatrix / QR 読み取り
+    qrcode-generator@2.0.4 … ラベルQR生成
+  ============================================================
+-->
+
+<style>
+  :root{
+    --bg:#eef2f3; --surface:#ffffff; --line:#cdd6d9;
+    --ink:#15242a; --ink-sub:#4c5d63; --brand:#13343b; --brand-2:#1f7a8c;
+    --ok:#0f7a33; --ng:#b3160c; --between:#0d5c8c; --label:#6a4b8a;
+    --radius:16px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+  html,body{margin:0;padding:0;}
+  body{
+    font-family:"Hiragino Kaku Gothic ProN","Yu Gothic UI","Noto Sans JP",system-ui,sans-serif;
+    background:var(--bg); color:var(--ink); font-size:18px; line-height:1.5;
+    -webkit-text-size-adjust:100%;
+  }
+  .app{max-width:560px;margin:0 auto;min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;}
+
+  header{background:var(--brand);color:#fff;padding:8px 12px;text-align:center;flex:0 0 auto;}
+  header h1{font-size:18px;margin:0;font-weight:700;letter-spacing:.02em;}
+
+  main{padding:10px;flex:1;display:flex;flex-direction:column;overflow:hidden;}
+
+  .instruction{
+    font-size:24px; font-weight:800; text-align:center; line-height:1.25;
+    background:var(--brand); color:#fff; border-radius:14px; padding:10px 12px; margin-bottom:8px;
+  }
+  .instruction.step2{background:var(--brand-2);}
+  .instruction.label{background:var(--label);}
+  .instruction-sub{font-size:16px;text-align:center;color:var(--ink-sub);margin:0 0 8px;min-height:20px;}
+
+  .cam-wrap{position:relative;background:#000;border-radius:16px;overflow:hidden;aspect-ratio:4/3;margin-bottom:10px;max-height:48dvh;flex:0 1 auto;}
+  video{width:100%;height:100%;object-fit:cover;display:block;}
+  @supports not (aspect-ratio: 4 / 3){
+    .cam-wrap{height:0;padding-top:75%;}
+    .cam-wrap video{position:absolute;top:0;right:0;bottom:0;left:0;height:100%;}
+  }
+  .guide{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;align-items:center;justify-content:center;pointer-events:none;}
+  .guide .frame{width:86%;height:24%;border:4px solid rgba(255,255,255,.95);border-radius:10px;box-shadow:0 0 0 9999px rgba(0,0,0,.30);}
+  .guide.square .frame{width:56%;height:0;padding-top:56%;}
+  .guide .hint{position:absolute;bottom:10px;left:0;right:0;text-align:center;color:#fff;font-size:16px;font-weight:700;text-shadow:0 1px 4px #000;}
+  .cam-off{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;align-items:center;justify-content:center;color:#cfe;font-size:18px;text-align:center;padding:20px;}
+  .cam-tools{position:absolute;left:8px;right:8px;top:8px;z-index:2;display:none;align-items:center;gap:8px;justify-content:space-between;}
+  .cam-tools.show{display:flex;}
+  .cam-tools button,.cam-tools label{background:rgba(0,0,0,.58);color:#fff;border:1px solid rgba(255,255,255,.45);border-radius:999px;padding:7px 10px;font-size:13px;font-weight:700;}
+  .cam-tools label{display:none;align-items:center;gap:6px;margin:0;}
+  .cam-tools label.show{display:flex;}
+  .cam-tools input{width:92px;}
+
+  .btn{display:flex;align-items:center;justify-content:center;gap:8px;border:0;border-radius:14px;
+    padding:14px 14px;font-size:20px;font-weight:800;background:var(--brand-2);color:#fff;width:100%;min-height:56px;}
+  .btn.big{font-size:23px;min-height:62px;}
+  .btn.secondary{background:#e6edee;color:var(--brand);border:2px solid var(--line);}
+  .btn.labelc{background:var(--label);}
+  .btn:active{transform:translateY(1px);}
+  .btn[disabled]{opacity:.45;}
+  .stack > * + *{margin-top:8px;}
+
+  .footer-links{margin-top:auto;padding-top:8px;display:flex;justify-content:center;gap:16px;flex-wrap:wrap;}
+  .footer-links button{background:none;border:0;color:#90a0a5;font-size:15px;padding:8px 6px;text-decoration:underline;}
+
+  /* ===== ラベル作成モード パネル ===== */
+  .label-panel{display:none;background:var(--surface);border:2px solid var(--line);border-radius:14px;padding:12px;margin-bottom:8px;}
+  .label-panel.show{display:block;}
+  .label-panel .field-title{font-size:15px;font-weight:800;color:var(--ink-sub);margin-bottom:4px;}
+  .label-panel input[type=text]{width:100%;padding:10px 12px;font-size:18px;border:2px solid var(--line);border-radius:10px;}
+  .gtin-list{margin:10px 0 4px;display:flex;flex-direction:column;gap:6px;}
+  .gtin-chip{display:flex;align-items:center;justify-content:space-between;gap:8px;background:#f2ecf8;border:1px solid #d6c6e8;border-radius:10px;padding:6px 6px 6px 12px;}
+  .gtin-chip .g{font-size:17px;font-weight:700;letter-spacing:.03em;word-break:break-all;}
+  .gtin-chip .del{flex:0 0 auto;background:#fff;border:2px solid #b3160c;color:#b3160c;border-radius:10px;
+    min-width:52px;min-height:44px;font-size:15px;font-weight:800;}
+  .gtin-empty{font-size:15px;color:var(--ink-sub);text-align:center;padding:8px 0;}
+  .label-row{display:flex;gap:8px;margin-top:10px;}
+  .label-row .btn{font-size:17px;min-height:52px;padding:10px;}
+
+  /* ===== 全画面オーバーレイ（中間確認 / 判定 / QR表示） ===== */
+  .overlay{position:fixed;top:0;right:0;bottom:0;left:0;z-index:100;display:none;flex-direction:column;align-items:center;justify-content:center;
+    color:#fff;text-align:center;padding:22px;overflow:auto;}
+  .overlay.show{display:flex;}
+  .overlay.ok{background:var(--ok);}
+  .overlay.ng{background:var(--ng);}
+  .overlay.between{background:var(--between);}
+  .overlay .mark{font-size:100px;line-height:1;font-weight:900;margin-bottom:4px;}
+  .overlay .verdict{font-size:46px;font-weight:900;letter-spacing:.04em;margin-bottom:8px;line-height:1.2;}
+  .overlay .stopword{font-size:42px;font-weight:900;background:rgba(0,0,0,.22);border-radius:14px;
+    padding:10px 16px;margin:6px 0 12px;line-height:1.25;}
+  .overlay .ov-sub{font-size:21px;font-weight:700;margin-bottom:10px;line-height:1.5;max-width:460px;}
+  .overlay .ov-name{font-size:17px;font-weight:700;margin-bottom:14px;opacity:.95;word-break:break-all;line-height:1.6;}
+  .overlay .confirm{width:100%;max-width:440px;background:#fff;color:#15242a;}
+  .overlay .countdown{margin-top:12px;font-size:18px;opacity:.95;}
+
+  .move-hint{font-size:64px;line-height:1;margin:2px 0 12px;letter-spacing:.1em;}
+
+  .push-btn{
+    flex-direction:row; gap:14px;
+    font-size:26px; line-height:1.3; min-height:96px;
+    background:#ffd23e; color:#15242a;
+    border:4px solid #15242a; border-radius:20px;
+    animation:push-pulse 1.6s ease-in-out infinite;
+  }
+  .push-btn:active{transform:translateY(3px);}
+  .push-icon{font-size:44px;line-height:1;}
+  @keyframes push-pulse{
+    0%,100%{box-shadow:0 0 0 0 rgba(255,255,255,.55);}
+    50%    {box-shadow:0 0 0 14px rgba(255,255,255,0);}
+  }
+  @media (prefers-reduced-motion: reduce){.push-btn{animation:none;}}
+
+  /* NG時ワンタップ分類（記録用） */
+  .ng-classify{width:100%;max-width:440px;margin-top:4px;}
+  .ng-classify .nc-title{font-size:17px;font-weight:800;margin-bottom:8px;opacity:.95;}
+  .ng-classify .btn{background:#fff;color:#15242a;font-size:19px;min-height:58px;margin-top:8px;}
+  .ng-classify .nc-skip{background:none;border:0;color:rgba(255,255,255,.85);font-size:15px;text-decoration:underline;margin-top:14px;padding:8px;}
+
+  /* QRラベル表示（白背景） */
+  .overlay.qr{background:#fff;color:var(--ink);justify-content:flex-start;padding-top:18px;}
+  .qr-print{display:flex;flex-direction:column;align-items:center;}
+  .qr-print canvas{max-width:82vw;height:auto;image-rendering:pixelated;border:1px solid #ddd;}
+  .qr-print .qr-name{font-size:24px;font-weight:900;margin-top:10px;word-break:break-all;}
+  .qr-print .qr-meta{font-size:14px;color:var(--ink-sub);margin-top:4px;line-height:1.6;word-break:break-all;max-width:440px;}
+  .qr-actions{width:100%;max-width:440px;margin-top:16px;}
+  .qr-actions .btn{margin-top:8px;}
+
+  .modal{position:fixed;top:0;right:0;bottom:0;left:0;z-index:120;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center;padding:18px;}
+  .modal.show{display:flex;}
+  .modal .box{background:#fff;border-radius:18px;padding:18px;width:100%;max-width:440px;max-height:88vh;overflow:auto;}
+  .about-lead{margin:0 0 14px;font-size:16px;line-height:1.6;}
+  .about-warn{background:#fff7e6;border:1px solid #f0d28a;border-radius:12px;padding:12px 14px;margin-bottom:14px;}
+  .about-warn-title{font-weight:800;color:#7a5300;margin-bottom:6px;font-size:15px;}
+  .about-warn ul{margin:0;padding-left:1.2em;}
+  .about-warn li{font-size:14px;line-height:1.55;margin-bottom:6px;color:#5a4200;}
+  .about-sec{margin-bottom:12px;}
+  .about-sec-title{font-weight:800;font-size:15px;margin-bottom:4px;}
+  .about-sec ol{margin:0;padding-left:1.3em;}
+  .about-sec li{font-size:15px;line-height:1.55;margin-bottom:3px;}
+  .about-ver{margin:10px 0 0;text-align:right;font-size:13px;}
+  .modal h3{margin:0 0 12px;font-size:20px;}
+  .modal input[type=text]{width:100%;padding:12px;font-size:17px;border:1px solid var(--line);border-radius:10px;}
+  .modal .muted{color:var(--ink-sub);font-size:15px;}
+  .row{display:flex;gap:10px;}
+
+  .log-stats{display:flex;gap:8px;margin-bottom:12px;}
+  .log-stat{flex:1;background:#eef2f3;border-radius:12px;padding:10px;text-align:center;}
+  .log-stat .n{font-size:26px;font-weight:900;}
+  .log-stat .l{font-size:13px;color:var(--ink-sub);}
+  .log-stat.ok .n{color:var(--ok);}
+  .log-stat.ng .n{color:var(--ng);}
+
+  .banner-err{display:none;background:#fbe6e4;border:1px solid #e3a39d;color:#8f1109;border-radius:12px;padding:12px 14px;font-size:15px;margin-bottom:12px;}
+  .banner-err.show{display:block;}
+  .toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);z-index:130;background:rgba(21,36,42,.92);color:#fff;
+    font-size:16px;font-weight:700;border-radius:999px;padding:10px 18px;display:none;max-width:88vw;text-align:center;}
+  .toast.show{display:block;}
+
+  @media print{
+    body *{visibility:hidden;}
+    #qrOverlay,#qrOverlay *{visibility:visible;}
+    #qrOverlay{position:absolute;top:0;left:0;right:0;background:#fff;}
+    #qrOverlay .no-print{display:none !important;}
+  }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <header><h1>カセット照合チェッカー（簡易版）</h1></header>
+
+  <main>
+    <div id="errorBanner" class="banner-err"></div>
+
+    <div id="instruction" class="instruction">下の ボタンを 押してください</div>
+    <div id="instructionSub" class="instruction-sub"></div>
+
+    <div class="cam-wrap">
+      <video id="video" playsinline muted></video>
+      <div class="cam-tools" id="camTools">
+        <button id="torchBtn" type="button" onclick="toggleTorch()">ライト</button>
+        <label id="zoomWrap">ズーム <input id="zoomRange" type="range" step="0.1" oninput="setZoom(this.value)"></label>
+      </div>
+      <div class="guide" id="guide" style="display:none;">
+        <div class="frame"></div>
+        <div class="hint" id="guideHint">わくに 合わせてください</div>
+      </div>
+      <div class="cam-off" id="camOff">カメラは とまっています</div>
+    </div>
+
+    <!-- ラベル作成モード：編集パネル -->
+    <div id="labelPanel" class="label-panel">
+      <div class="field-title">カセットの 名前（薬の名前など）</div>
+      <input type="text" id="labelName" maxlength="20" placeholder="例: アムロジピン5" />
+      <div class="field-title" style="margin-top:10px;">このカセットで 正しい薬のGTIN <span id="gtinCount"></span></div>
+      <div class="gtin-list" id="gtinList"></div>
+      <div class="label-row">
+        <button class="btn secondary" style="flex:1;" onclick="manualStart()">手で追加</button>
+        <button class="btn labelc" style="flex:1.4;" id="makeQrBtn" onclick="makeQr()">QRラベルを 作る</button>
+      </div>
+      <div class="label-row">
+        <button class="btn secondary" style="flex:1;" onclick="exitLabelMode()">照合に もどる</button>
+      </div>
+    </div>
+
+    <div class="stack" id="verifyButtons">
+      <button id="startBtn" class="btn big" onclick="startCamera()">カメラを はじめる</button>
+      <button id="redoBtn" class="btn secondary" style="display:none;" onclick="resetAll()">やり直す</button>
+    </div>
+
+    <div class="footer-links">
+      <button onclick="manualStart()">手入力</button>
+      <button onclick="openLabelMenu()">ラベル作成</button>
+      <button onclick="openLogModal()">記録</button>
+      <button onclick="openModal('aboutModal')">ⓘ について</button>
+    </div>
+  </main>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<!-- ===== 中間確認オーバーレイ（①→②の間 / 誤読防止の1動作） ===== -->
+<div id="betweenOverlay" class="overlay between">
+  <div class="mark">✓</div>
+  <div class="verdict">① 薬が<br>読めました</div>
+  <div class="move-hint">💊 ➡</div>
+  <div class="ov-sub">薬を カメラの前から<br><strong>どけてください</strong></div>
+  <div class="ov-name" id="btwGtin"></div>
+  <button class="btn big confirm push-btn" onclick="proceedToCassette()">
+    <span class="push-icon">👉</span>
+    <span>どけたら<br>ここを おす</span>
+  </button>
+</div>
+
+<!-- ===== 判定オーバーレイ ===== -->
+<div id="overlay" class="overlay">
+  <div class="mark" id="ovMark">〇</div>
+  <div class="verdict" id="ovVerdict">正解です</div>
+  <div class="stopword" id="ovStop" style="display:none;">入れないでください</div>
+  <div class="ov-sub" id="ovSub"></div>
+  <div class="ov-name" id="ovName"></div>
+  <div class="ng-classify" id="ngClassify" style="display:none;">
+    <div class="nc-title">【記録】どちらでしたか？（1回タップ）</div>
+    <button class="btn" onclick="classifyNg('ちがう薬だった')">ほんとうに ちがう薬だった</button>
+    <button class="btn" onclick="classifyNg('誤判定かも')">薬は合っているはず（誤判定かも）</button>
+    <button class="btn" onclick="classifyNg('わからない')">わからない</button>
+    <button class="nc-skip" onclick="classifyNg('未選択')">えらばずに とじる</button>
+  </div>
+  <div class="countdown" id="ovCountdown"></div>
+</div>
+
+<!-- ===== QRラベル表示オーバーレイ ===== -->
+<div id="qrOverlay" class="overlay qr">
+  <div class="qr-print">
+    <canvas id="qrCanvas"></canvas>
+    <div class="qr-name" id="qrName"></div>
+    <div class="qr-meta" id="qrMeta"></div>
+  </div>
+  <div class="qr-actions no-print">
+    <button class="btn labelc" onclick="saveQrPng()">画像で 保存（PNG）</button>
+    <button class="btn secondary" onclick="window.print()">印刷</button>
+    <button class="btn secondary" onclick="closeQr()">とじて つづける</button>
+  </div>
+</div>
+
+<!-- ===== 手入力モーダル（Bluetooth/USBリーダー兼用） ===== -->
+<div id="manualModal" class="modal">
+  <div class="box">
+    <h3 id="manualTitle">手入力</h3>
+    <p class="muted" style="margin-top:0;">入力間違いに注意してください。</p>
+    <input type="text" id="manualInput" placeholder="読み取り値を入力" />
+    <div style="height:14px;"></div>
+    <div class="row">
+      <button class="btn secondary" style="flex:1;" onclick="closeModal('manualModal')">やめる</button>
+      <button class="btn" style="flex:1;" id="manualApplyBtn" onclick="applyManual()">この内容で 決定</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== ラベル作成メニュー ===== -->
+<div id="labelMenuModal" class="modal">
+  <div class="box">
+    <h3>ラベル作成</h3>
+    <p class="muted" style="margin-top:0;">カセットに貼るQRラベルを作ります。1枚のQRに、その薬の正しいGTIN（バラ瓶・PTPなど）を最大8件まで入れられます。</p>
+    <div class="stack">
+      <button class="btn labelc" onclick="startLabelNew()">新しく 作る</button>
+      <button class="btn labelc" onclick="startLabelEditExisting()">今のラベルを 読みこんで 直す</button>
+      <button class="btn secondary" onclick="closeModal('labelMenuModal')">やめる</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 記録（ログ）モーダル ===== -->
+<div id="logModal" class="modal">
+  <div class="box">
+    <h3>照合の記録</h3>
+    <p class="muted" style="margin-top:0;">この端末の中だけに保存されます（患者情報は含まれません）。最大2000件、古いものから消えます。</p>
+    <div class="log-stats">
+      <div class="log-stat"><div class="n" id="lsTotal">0</div><div class="l">合計</div></div>
+      <div class="log-stat ok"><div class="n" id="lsOkToday">0</div><div class="l">今日の 〇</div></div>
+      <div class="log-stat ng"><div class="n" id="lsNgToday">0</div><div class="l">今日の ×</div></div>
+    </div>
+    <div class="stack">
+      <button class="btn" onclick="exportCsv()">CSVで ダウンロード</button>
+      <button class="btn secondary" onclick="clearLog()">記録を 全部消す</button>
+      <button class="btn secondary" onclick="closeModal('logModal')">閉じる</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===== 「について」モーダル（免責・使い方をアプリ内に同梱） ===== -->
+<div id="aboutModal" class="modal">
+  <div class="box">
+    <h3>このアプリについて</h3>
+
+    <p class="about-lead">
+      薬とカセットの <strong>バーコードが合っているか</strong> だけを確認し、○か×を表示する道具です。
+      無料・非営利で提供しています。
+    </p>
+
+    <div class="about-warn">
+      <div class="about-warn-title">⚠ 使う前に必ずお読みください</div>
+      <ul>
+        <li>これは <strong>調剤監査・処方監査の道具ではありません。</strong>バーコードの一致だけを見ます。</li>
+        <li>同じ薬でも <strong>包装や規格が変わるとGTIN（商品コード）が変わる</strong> ことがあり、正しくても「違います」と出る場合があります。その場合はラベルを作り直してください（ロットや使用期限ではGTINは変わりません）。</li>
+        <li>カセットのQRラベルに入れたGTINが間違っていれば、<strong>間違ったまま「正解」</strong> になります。ラベル作成時は必ず現物の薬から読み取って登録してください。</li>
+        <li><strong>医療機器ではありません。</strong>品質保証・法的認証を受けたものではありません。</li>
+        <li><strong>最終的な確認と責任は、使う薬剤師ご自身にあります。</strong>○が出ても必ず目視で確認してください。</li>
+        <li><strong>無保証・サポートなし・更新は約束しません。</strong>導入と運用の可否は各自の判断と責任で行ってください。</li>
+      </ul>
+    </div>
+
+    <div class="about-sec">
+      <div class="about-sec-title">使い方（照合）</div>
+      <ol>
+        <li>「カメラを はじめる」を押す</li>
+        <li>① これから充填する薬のバーコード（GS1）を読む</li>
+        <li>薬をどけてボタンを押し、② カセットのQRラベルを読む</li>
+      </ol>
+      <p class="muted" style="margin:6px 0 0;">①は薬のGS1コード（DataBar等）だけ、②はQRだけを受け付けます。結果は 音・振動・色・文字・記号 で知らせます。× のときは充填せず担当者に確認してください。</p>
+    </div>
+
+    <div class="about-sec">
+      <div class="about-sec-title">ラベルと記録について</div>
+      <ol>
+        <li>カセットQRには同じ薬の複数GTIN（バラ瓶・PTP等）を入れられます</li>
+        <li>ラベルの作成・修正は「ラベル作成」から。修正は今のラベルを読みこんで差分だけ直せます</li>
+        <li>照合結果はこの端末の中だけに記録されます（送信されません）。「記録」からCSVで取り出せます</li>
+      </ol>
+    </div>
+
+    <p class="muted about-ver" id="aboutVersion"></p>
+
+    <div style="height:14px;"></div>
+    <button class="btn" onclick="closeModal('aboutModal')">閉じる</button>
+  </div>
+</div>
+
+<script type="module">
+/* ============================================================
+   簡易版 v2.0 メインスクリプト
+   ============================================================ */
+
+/* ---------- 読み取りフォーマット（フェーズ別に分離） ----------
+   ① 薬       … GS1 DataBar系 / GS1 DataMatrix（＝製品表示コード）
+   ② カセット … QRコード（＝院内ラベル）のみ
+   これにより「①の薬を②でもう一度読んで正解」は原理的に起こらない。 */
+const DRUG_FORMATS  = ["DataBarLimited", "DataBar", "DataBarExpanded", "DataMatrix"];
+const LABEL_FORMATS = ["QRCode"];
+const MAX_GTINS = 8;
+
+/* ---------- 状態 ----------
+   phase: idle → drug → between → cassette → result
+   ラベル作成: labelLoad（既存QR読込）→ labelEdit（薬を読んで追加）→ labelQR */
+const state = {
+  phase:"idle",
+  firstGtin:"", firstMode:"camera",
+  label:{ name:"", gtins:[] }          // ラベル編集中データ
+};
+let cameraOn = false, locked = false, resetTimer = null, cdTimer = null;
+let lastLogId = null;
+
+const STD = {
+  successAutoMs: 4700,
+  cassetteStartLockMs: 900,   // ②開始直後の残像フレーム対策（保険）
+  labelAddLockMs: 800         // ラベル編集中の連続追加防止
+};
+
+/* ============================================================
+   1) 読み取りエンジン（zxing-wasm 同梱版 / BarcodeDetector 補助）
+   ============================================================ */
+let zxing = null, zxingReady = false, nativeDetector = null;
+
+async function initEngine(){
+  try{
+    // vendor/ に同梱（CDN非依存）。更新時は vendor ごと差し替え、sw.js の CACHE 名も更新する。
+    const mod = await import("./vendor/zxing/reader/index.js");
+    mod.setZXingModuleOverrides({
+      locateFile: (path, prefix) => path.endsWith(".wasm")
+        ? new URL("vendor/zxing/zxing_reader.wasm", document.baseURI).href
+        : prefix + path,
+    });
+    zxing = mod; zxingReady = true;
+  }catch(e){ zxingReady = false; console.error("zxing-wasm load failed:", e); }
+
+  if("BarcodeDetector" in window){
+    try{ nativeDetector = new BarcodeDetector({formats:["qr_code","data_matrix"]}); }catch(e){}
+  }
+  if(!zxingReady && !nativeDetector){
+    showError("読み取りエンジンを利用できません。手入力でご利用ください。");
+  }else if(!zxingReady){
+    showError("DataBar Limited対応ライブラリを読み込めませんでした。薬のバーコードは手入力が必要です。");
+  }
+}
+
+const NATIVE_FMT = { "qr_code":"QRCode", "data_matrix":"DataMatrix" };
+
+async function decode(canvas, imageData, formats){
+  if(zxingReady && zxing){
+    try{
+      const res = await zxing.readBarcodesFromImageData(imageData, { tryHarder:true, formats:formats, maxNumberOfSymbols:1 });
+      const hit = (res||[]).find(r => r && r.text);
+      if(hit) return { text: hit.text, format: hit.format };
+    }catch(e){}
+  }
+  if(nativeDetector){
+    try{
+      const codes = await nativeDetector.detect(canvas);
+      for(const c of (codes||[])){
+        const f = NATIVE_FMT[c.format] || c.format;
+        if(formats.includes(f)) return { text:c.rawValue, format:f };
+      }
+    }catch(e){}
+  }
+  return null;
+}
+
+/* ============================================================
+   2) カメラ & 連続読み取りループ
+   ============================================================ */
+const video = document.getElementById("video");
+const work = document.createElement("canvas");
+const wctx = work.getContext("2d", { willReadFrequently:true });
+let stream = null, loopHandle = null;
+let activeTrack = null, cameraCaps = {}, torchOn = false;
+
+function phaseFormats(){
+  if(state.phase==="drug" || state.phase==="labelEdit") return DRUG_FORMATS;
+  if(state.phase==="cassette" || state.phase==="labelLoad") return LABEL_FORMATS;
+  return null; // スキャンしないフェーズ
+}
+
+window.startCamera = async function(){
+  try{
+    if(cameraOn && isStreamLive()){
+      await ensureCameraActive();
+      if(state.phase==="idle") setPhase("drug");
+      return;
+    }
+    stream = await navigator.mediaDevices.getUserMedia({
+      video:{ facingMode:{ ideal:"environment" }, width:{ ideal:1280 }, height:{ ideal:720 } },
+      audio:false
+    });
+    video.srcObject = stream; await video.play();
+    activeTrack = stream.getVideoTracks()[0] || null;
+    setupCameraTools();
+    cameraOn = true;
+    document.getElementById("camOff").style.display = "none";
+    document.getElementById("guide").style.display = "flex";
+    document.getElementById("startBtn").style.display = "none";
+    document.getElementById("redoBtn").style.display = "flex";
+    ensureAudio();
+    if(state.phase==="idle") setPhase("drug");
+    runLoop();
+  }catch(e){
+    showError("カメラを起動できません（HTTPSでアクセスし、カメラを許可してください）: " + (e&&e.message?e.message:e));
+  }
+};
+
+function runLoop(){
+  if(loopHandle){ clearTimeout(loopHandle); loopHandle = null; }
+  const interval = 220;
+  const tick = async () => {
+    loopHandle = null;
+    if(!cameraOn) return;
+    if(document.hidden){ return; }
+    // ★ between / result / labelQR 等では formats=null＝スキャン完全停止
+    const formats = phaseFormats();
+    if(!locked && formats && video.videoWidth){
+      const vw = video.videoWidth, vh = video.videoHeight;
+      const roi = scanRoi(vw, vh);
+      const sc = Math.min(1, 1000/Math.max(roi.sw,roi.sh));
+      const cw = Math.round(roi.sw*sc), ch = Math.round(roi.sh*sc);
+      if(work.width !== cw) work.width = cw;
+      if(work.height !== ch) work.height = ch;
+      wctx.drawImage(video, roi.sx, roi.sy, roi.sw, roi.sh, 0, 0, cw, ch);
+      const img = wctx.getImageData(0, 0, cw, ch);
+      const hit = await decode(work, img, formats);
+      if(hit && hit.text) handleScan(hit.text, hit.format, "camera");
+    }
+    loopHandle = setTimeout(tick, interval);
+  };
+  tick();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if(document.hidden){
+    if(loopHandle){ clearTimeout(loopHandle); loopHandle = null; }
+  }else if(cameraOn){
+    ensureCameraActive();
+  }
+});
+
+function lockBriefly(ms){ locked = true; setTimeout(() => { locked = false; }, ms); }
+
+function isStreamLive(){
+  return !!(stream && stream.getVideoTracks().some(t => t.readyState === "live"));
+}
+
+async function ensureCameraActive(){
+  if(!cameraOn) return false;
+  if(!isStreamLive()){
+    cameraOn = false; stream = null; activeTrack = null;
+    await startCamera();
+    return cameraOn;
+  }
+  try{
+    if(video.srcObject !== stream) video.srcObject = stream;
+    if(video.paused || video.readyState < 2) await video.play();
+  }catch(e){
+    showError("カメラ映像の再開に失敗しました。画面を一度タップするか、再読み込みしてください: " + (e&&e.message?e.message:e));
+  }
+  document.getElementById("camOff").style.display = "none";
+  document.getElementById("guide").style.display = "flex";
+  document.getElementById("startBtn").style.display = "none";
+  document.getElementById("redoBtn").style.display = "flex";
+  if(!activeTrack) activeTrack = stream.getVideoTracks()[0] || null;
+  if(activeTrack && (!cameraCaps || Object.keys(cameraCaps).length===0)) setupCameraTools();
+  if(!loopHandle) runLoop();
+  return true;
+}
+
+function scanRoi(vw, vh){
+  // QR系フェーズは正方形寄り、GS1系フェーズは横長の枠
+  const qrPhase = (state.phase==="cassette" || state.phase==="labelLoad");
+  if(qrPhase){
+    const s = Math.round(Math.min(vw, vh) * 0.62);
+    return { sx: Math.round((vw-s)/2), sy: Math.round((vh-s)/2), sw:s, sh:s };
+  }
+  const sw = Math.round(vw * 0.92);
+  const sh = Math.round(vh * 0.34);
+  return {
+    sx: Math.max(0, Math.round((vw - sw) / 2)),
+    sy: Math.max(0, Math.round((vh - sh) / 2)),
+    sw, sh
+  };
+}
+
+function setGuideShape(){
+  const g = document.getElementById("guide");
+  const qrPhase = (state.phase==="cassette" || state.phase==="labelLoad");
+  g.classList.toggle("square", qrPhase);
+  document.getElementById("guideHint").textContent = qrPhase ? "QRを わくに 合わせてください" : "わくに 合わせてください";
+}
+
+function setupCameraTools(){
+  const tools = document.getElementById("camTools");
+  const zoomWrap = document.getElementById("zoomWrap");
+  const zoom = document.getElementById("zoomRange");
+  const torchBtn = document.getElementById("torchBtn");
+  tools.classList.remove("show"); zoomWrap.classList.remove("show");
+  torchBtn.style.display = "none";
+  if(!activeTrack || !activeTrack.getCapabilities) return;
+  cameraCaps = activeTrack.getCapabilities() || {};
+  let hasTool = false;
+  if(cameraCaps.zoom){
+    zoom.min = cameraCaps.zoom.min;
+    zoom.max = cameraCaps.zoom.max;
+    zoom.step = cameraCaps.zoom.step || 0.1;
+    const ideal = Math.min(cameraCaps.zoom.max, Math.max(cameraCaps.zoom.min, cameraCaps.zoom.min + (cameraCaps.zoom.max - cameraCaps.zoom.min) * 0.35));
+    zoom.value = ideal;
+    zoomWrap.classList.add("show");
+    setZoom(ideal);
+    hasTool = true;
+  }
+  if(cameraCaps.torch){
+    torchBtn.style.display = "inline-flex";
+    hasTool = true;
+  }
+  if(hasTool) tools.classList.add("show");
+}
+
+let zoomBusy = false, zoomNext = null;
+window.setZoom = async function(value){
+  zoomNext = Number(value);
+  if(zoomBusy || !activeTrack || !cameraCaps.zoom) return;
+  zoomBusy = true;
+  try{
+    while(zoomNext !== null && activeTrack){
+      const v = zoomNext; zoomNext = null;
+      await activeTrack.applyConstraints({ advanced:[{ zoom:v }] });
+    }
+  }catch(e){ zoomNext = null; }
+  zoomBusy = false;
+};
+
+window.toggleTorch = async function(){
+  if(!activeTrack || !cameraCaps.torch) return;
+  torchOn = !torchOn;
+  try{
+    await activeTrack.applyConstraints({ advanced:[{ torch:torchOn }] });
+    document.getElementById("torchBtn").textContent = torchOn ? "ライトON" : "ライト";
+  }catch(e){ torchOn = false; }
+};
+
+/* ============================================================
+   3) 正規化（GTIN抽出）とカセットラベル解析
+   ============================================================ */
+function normalizeGtin(raw){
+  let s = String(raw==null?"":raw).trim();
+  const m = s.match(/\(01\)(\d{14})/); if(m) return m[1];
+  let d = s.replace(/\D/g, "");
+  if(d.length===16 && d.startsWith("01")) return d.slice(2);
+  if(d.length===14) return d;
+  if(d.length===13) return "0"+d;
+  if(d.length===12) return "00"+d;
+  if(d.length===8)  return "000000"+d;
+  if(d.length>14){ if(d.startsWith("01") && d.length-2>=14) return d.slice(2,16); return d.slice(-14); }
+  return d.padStart(14,"0");
+}
+
+function isValidGtin(g){
+  return !!g && /^\d{14}$/.test(g) && !/^0+$/.test(g) && /\d{8,}/.test(g);
+}
+
+function safeDecode(s){ try{ return decodeURIComponent(s); }catch(e){ return s; } }
+
+/* カセットQRの解析。
+   新: CAS2|<名前(URIエンコード)>|g1,g2,...   … 複数GTIN
+   旧: CASSETTE|<ID>|<GTIN>                   … 互換（1件）
+   素: GTIN/JAN単体                            … 互換（1件） */
+function parseCassetteLabel(text){
+  const s = String(text==null?"":text).trim();
+  if(/^CAS2\|/i.test(s)){
+    const p = s.split("|");
+    const name = safeDecode(p[1]||"").slice(0,20);
+    const gtins = (p[2]||"").split(",").map(normalizeGtin).filter(isValidGtin);
+    if(gtins.length) return { name, gtins };
+    return null;
+  }
+  if(/^CASSETTE\|/i.test(s)){
+    const p = s.split("|");
+    const g = normalizeGtin(p[2]||"");
+    if(isValidGtin(g)) return { name:(p[1]||"").slice(0,20), gtins:[g] };
+    return null;
+  }
+  const g = normalizeGtin(s);
+  if(isValidGtin(g)) return { name:"", gtins:[g] };
+  return null;
+}
+
+/* ============================================================
+   4) 照合フロー
+   ============================================================ */
+function setInstruction(main, sub, cls){
+  const el = document.getElementById("instruction");
+  el.textContent = main;
+  el.classList.toggle("step2", cls==="step2");
+  el.classList.toggle("label", cls==="label");
+  document.getElementById("instructionSub").textContent = sub || "";
+}
+
+function setPhase(p){
+  state.phase = p;
+  const labelMode = (p==="labelLoad" || p==="labelEdit" || p==="labelQR");
+  document.getElementById("labelPanel").classList.toggle("show", p==="labelEdit");
+  document.getElementById("verifyButtons").style.display = labelMode ? "none" : "";
+  if(p==="idle"){ setInstruction("下の ボタンを 押してください",""); }
+  else if(p==="drug"){ setInstruction("① 薬を 読んでください","薬のGS1バーコードを白い枠に合わせてください（QRは受け付けません）"); }
+  else if(p==="cassette"){ setInstruction("② カセットの QRを 読んでください","カセットのQRラベルを白い枠に合わせてください", "step2"); }
+  else if(p==="labelLoad"){ setInstruction("直す ラベルのQRを 読んでください","今カセットに貼ってあるQRを読みこみます", "label"); }
+  else if(p==="labelEdit"){ setInstruction("ラベル：薬を 読むと 追加されます","バラ瓶・PTPなど、このカセットで正しい薬を全部読んでください", "label"); }
+  setGuideShape();
+}
+
+function handleScan(text, format, mode){
+  if(state.phase==="drug"){
+    const gtin = normalizeGtin(text);
+    if(!isValidGtin(gtin)) return;                    // 数字が取れない読み取りは無視
+    state.firstGtin = gtin; state.firstMode = mode;
+    soundShort(); if(navigator.vibrate) navigator.vibrate(40);
+    // ★スキャン完全停止 → 中間確認へ。ボタンを押すまで②は始まらない。
+    setPhase("between");
+    document.getElementById("btwGtin").textContent = "読み取ったGTIN：" + state.firstGtin;
+    document.getElementById("betweenOverlay").classList.add("show");
+
+  }else if(state.phase==="cassette"){
+    const parsed = parseCassetteLabel(text);
+    if(!parsed) return;                               // 解析できないQRは無視
+    lockBriefly(600);
+    const ok = isValidGtin(state.firstGtin) && parsed.gtins.includes(state.firstGtin);
+    showResult(ok ? "ok" : "ng", parsed, mode);
+
+  }else if(state.phase==="labelLoad"){
+    const parsed = parseCassetteLabel(text);
+    if(!parsed) return;
+    lockBriefly(800);
+    state.label.name = parsed.name;
+    state.label.gtins = parsed.gtins.slice(0, MAX_GTINS);
+    document.getElementById("labelName").value = state.label.name;
+    soundShort(); if(navigator.vibrate) navigator.vibrate(60);
+    setPhase("labelEdit");
+    renderGtinList();
+    showToast("読みこみました。追加や削除で直せます");
+
+  }else if(state.phase==="labelEdit"){
+    const gtin = normalizeGtin(text);
+    if(!isValidGtin(gtin)) return;
+    lockBriefly(STD.labelAddLockMs);
+    if(state.label.gtins.includes(gtin)){
+      soundDup(); showToast("すでに 追加ずみです");
+      return;
+    }
+    if(state.label.gtins.length >= MAX_GTINS){
+      soundDup(); showToast("これ以上は 入りません（最大" + MAX_GTINS + "件）");
+      return;
+    }
+    state.label.gtins.push(gtin);
+    soundShort(); if(navigator.vibrate) navigator.vibrate(40);
+    renderGtinList();
+    showToast("追加しました（" + state.label.gtins.length + "件）");
+  }
+}
+
+// 中間確認ボタン：薬を枠から外したという操作者の申告をゲートにする
+window.proceedToCassette = function(){
+  document.getElementById("betweenOverlay").classList.remove("show");
+  setPhase("cassette");
+  // 保険: ボタンを押した瞬間にまだ薬が映っていた場合の残像フレーム対策
+  // （②はQRのみ受理なので薬のGS1は元々通らないが、多重防御として残す）
+  lockBriefly(STD.cassetteStartLockMs);
+  soundShort();
+};
+
+/* ============================================================
+   5) 判定表示（文字＋記号＋音＋振動＋背景色を必ず併用）
+        NG は自動では消えない：ワンタップ分類＝確認操作で閉じる
+   ============================================================ */
+function showResult(kind, parsed, mode){ // 'ok' | 'ng'
+  state.phase = "result";
+  const ov = document.getElementById("overlay");
+  const mark = document.getElementById("ovMark");
+  const verdict = document.getElementById("ovVerdict");
+  const stop = document.getElementById("ovStop");
+  const sub = document.getElementById("ovSub");
+  const name = document.getElementById("ovName");
+  const nc = document.getElementById("ngClassify");
+  ov.classList.remove("ok","ng");
+  stop.style.display = "none"; sub.textContent = ""; name.textContent = "";
+  nc.style.display = "none";
+  clearTimeout(resetTimer); clearInterval(cdTimer);
+  document.getElementById("ovCountdown").textContent = "";
+
+  const cname = parsed.name ? escapeHtml(parsed.name) : "（名前なし）";
+  name.innerHTML = "薬GTIN：" + escapeHtml(state.firstGtin)
+    + "<br>カセット：" + cname + "（登録GTIN " + parsed.gtins.length + "件）";
+
+  // ログ記録（NGは分類を後から更新する）
+  lastLogId = addLog({
+    id: Date.now() + "-" + Math.floor(Math.random()*1e6),
+    t: new Date().toISOString(),
+    r: (kind==="ok" ? "OK" : "NG"),
+    d: state.firstGtin,
+    c: parsed.name || "",
+    n: parsed.gtins.length,
+    m: (state.firstMode==="manual" || mode==="manual") ? "手入力" : "カメラ",
+    k: (kind==="ok" ? "" : "未選択"),
+    v: APP_VERSION
+  });
+
+  if(kind==="ok"){
+    ov.classList.add("ok");
+    mark.textContent = "〇"; verdict.textContent = "正解です";
+    sub.textContent = "このカセットで 合っています";
+    soundSuccess();
+    if(navigator.vibrate) navigator.vibrate(120);
+    scheduleAutoReset(STD.successAutoMs, "音が終わったら つぎへ");
+  }else{
+    ov.classList.add("ng");
+    mark.textContent = "×"; verdict.textContent = "違います";
+    stop.style.display = "block"; stop.textContent = "入れないでください";
+    sub.textContent = "薬と カセットが 合っていません。担当者に 確認してください";
+    nc.style.display = "block";        // ×は分類タップで閉じる（自動では消えない）
+    soundError();
+    if(navigator.vibrate) navigator.vibrate([250,120,250,120,350]);
+  }
+  ov.classList.add("show");
+}
+
+window.classifyNg = function(kindText){
+  if(lastLogId) updateLogClass(lastLogId, kindText);
+  lastLogId = null;
+  resetAll();
+};
+
+function scheduleAutoReset(ms, label){
+  const cd = document.getElementById("ovCountdown");
+  clearTimeout(resetTimer); clearInterval(cdTimer);
+  let r = Math.ceil(ms / 1000);
+  cd.textContent = `${label}（約${r}秒）`;
+  cdTimer = setInterval(() => {
+    r--;
+    cd.textContent = r > 0 ? `${label}（約${r}秒）` : "";
+    if(r <= 0) clearInterval(cdTimer);
+  }, 1000);
+  resetTimer = setTimeout(() => resetAll(), ms);
+}
+
+window.resetAll = async function(){
+  clearTimeout(resetTimer); clearInterval(cdTimer);
+  document.getElementById("overlay").classList.remove("show","ok","ng");
+  document.getElementById("betweenOverlay").classList.remove("show");
+  state.firstGtin=""; state.firstMode="camera";
+  locked = false;
+  if(cameraOn){
+    setPhase("drug");
+    await ensureCameraActive();
+  }else{
+    setPhase("idle");
+  }
+};
+
+/* ============================================================
+   6) ラベル作成モード（新規 / 差分修正）
+   ============================================================ */
+window.openLabelMenu = function(){ openModal("labelMenuModal"); };
+
+window.startLabelNew = async function(){
+  closeModal("labelMenuModal");
+  state.label = { name:"", gtins:[] };
+  document.getElementById("labelName").value = "";
+  setPhase("labelEdit");
+  renderGtinList();
+  if(!cameraOn) await startCamera(); else await ensureCameraActive();
+  setPhase("labelEdit"); // startCamera が drug に上書きした場合の戻し
+};
+
+window.startLabelEditExisting = async function(){
+  closeModal("labelMenuModal");
+  state.label = { name:"", gtins:[] };
+  setPhase("labelLoad");
+  if(!cameraOn) await startCamera(); else await ensureCameraActive();
+  setPhase("labelLoad");
+};
+
+window.exitLabelMode = function(){
+  state.label = { name:"", gtins:[] };
+  if(cameraOn) setPhase("drug"); else setPhase("idle");
+};
+
+function renderGtinList(){
+  const wrap = document.getElementById("gtinList");
+  const count = document.getElementById("gtinCount");
+  count.textContent = "（" + state.label.gtins.length + " / " + MAX_GTINS + "件）";
+  if(!state.label.gtins.length){
+    wrap.innerHTML = '<div class="gtin-empty">まだ ありません。薬のバーコードを読むと ここに入ります。</div>';
+    return;
+  }
+  wrap.innerHTML = state.label.gtins.map((g,i) =>
+    '<div class="gtin-chip"><span class="g">' + escapeHtml(g) + '</span>' +
+    '<button class="del" onclick="removeGtin(' + i + ')">削除</button></div>'
+  ).join("");
+}
+
+window.removeGtin = function(i){
+  const g = state.label.gtins[i];
+  if(!window.confirm("このGTINを ラベルから消しますか？\n" + g)) return;
+  state.label.gtins.splice(i,1);
+  renderGtinList();
+};
+
+/* --- QR生成（vendor/qrcode.mjs / 端末内で完結・通信なし） --- */
+let qrLib = null;
+async function ensureQrLib(){
+  if(qrLib) return qrLib;
+  const mod = await import("./vendor/qrcode.mjs");
+  qrLib = mod.default;
+  return qrLib;
+}
+
+window.makeQr = async function(){
+  state.label.name = (document.getElementById("labelName").value || "").trim().slice(0,20);
+  if(!state.label.gtins.length){ showToast("先に 薬を読んで GTINを追加してください"); return; }
+  if(!state.label.name){
+    if(!window.confirm("名前が空です。名前なしで作りますか？")) return;
+  }
+  let q;
+  try{
+    q = await ensureQrLib();
+  }catch(e){
+    showError("QR生成ライブラリを読み込めませんでした（vendor/qrcode.mjs）。");
+    return;
+  }
+  // 名前はURIエンコードしてASCII化（QRの文字コード差異を回避）
+  const payload = "CAS2|" + encodeURIComponent(state.label.name) + "|" + state.label.gtins.join(",");
+  const qr = q(0, "M");   // 型番自動 / 誤り訂正M
+  qr.addData(payload, "Byte");
+  qr.make();
+  drawLabelCanvas(qr);
+  document.getElementById("qrName").textContent = state.label.name || "（名前なし）";
+  document.getElementById("qrMeta").innerHTML =
+    "登録GTIN " + state.label.gtins.length + "件：" + state.label.gtins.map(escapeHtml).join(" / ") +
+    "<br>作成 " + new Date().toLocaleDateString("ja-JP") + "・" + escapeHtml(APP_VERSION);
+  setPhase("labelQR");
+  document.getElementById("qrOverlay").classList.add("show");
+  soundShort();
+};
+
+function drawLabelCanvas(qr){
+  const canvas = document.getElementById("qrCanvas");
+  const n = qr.getModuleCount();
+  const cell = 12, quiet = 4;                 // 印刷余裕をみて大きめに描画
+  const size = (n + quiet*2) * cell;
+  canvas.width = size; canvas.height = size;
+  canvas.style.width = Math.min(320, size/2) + "px";
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff"; ctx.fillRect(0,0,size,size);
+  ctx.fillStyle = "#000000";
+  for(let r=0;r<n;r++) for(let c=0;c<n;c++)
+    if(qr.isDark(r,c)) ctx.fillRect((c+quiet)*cell, (r+quiet)*cell, cell, cell);
+}
+
+window.saveQrPng = function(){
+  // 保存用: QR + 名前 + 件数 を1枚の画像に合成
+  const src = document.getElementById("qrCanvas");
+  const pad = 24, textH = 84;
+  const out = document.createElement("canvas");
+  out.width = src.width + pad*2;
+  out.height = src.height + pad*2 + textH;
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = "#ffffff"; ctx.fillRect(0,0,out.width,out.height);
+  ctx.drawImage(src, pad, pad);
+  ctx.fillStyle = "#000000"; ctx.textAlign = "center";
+  ctx.font = "bold 44px sans-serif";
+  ctx.fillText(state.label.name || "（名前なし）", out.width/2, src.height + pad + 52);
+  ctx.font = "24px sans-serif";
+  ctx.fillText("GTIN " + state.label.gtins.length + "件 / " + new Date().toLocaleDateString("ja-JP"), out.width/2, src.height + pad + 82);
+  const a = document.createElement("a");
+  const safeName = (state.label.name || "label").replace(/[\\\/:*?"<>| ]/g, "_");
+  a.download = "cassette_" + safeName + "_" + new Date().toISOString().slice(0,10) + ".png";
+  a.href = out.toDataURL("image/png");
+  document.body.appendChild(a); a.click(); a.remove();
+};
+
+window.closeQr = function(){
+  document.getElementById("qrOverlay").classList.remove("show");
+  setPhase("labelEdit");   // 続けて直せるように編集画面へ戻る
+};
+
+/* ============================================================
+   7) 手入力（Bluetooth/USBバーコードリーダー兼用）
+   ============================================================ */
+window.manualStart = function(){
+  if(state.phase==="between"){
+    alert("先に「どけたら ここを おす」ボタンを押してください。");
+    return;
+  }
+  if(state.phase==="labelLoad"){
+    alert("修正するラベルのQRを先に読みこんでください。");
+    return;
+  }
+  if(!window.confirm("手入力します。入力間違いに注意してください。")) return;
+  let title = "手入力：① 薬";
+  if(state.phase==="cassette") title = "手入力：② カセット";
+  else if(state.phase==="labelEdit") title = "手入力：GTINを追加";
+  document.getElementById("manualTitle").textContent = title;
+  document.getElementById("manualInput").value = "";
+  document.getElementById("manualInput").placeholder = "例: 04987123456789";
+  document.getElementById("manualModal").classList.add("show");
+  setTimeout(()=>document.getElementById("manualInput").focus(),50);
+};
+window.applyManual = function(){
+  const v = document.getElementById("manualInput").value.trim();
+  if(!v) return;
+  closeModal("manualModal");
+  if(state.phase==="idle") setPhase("drug");
+  handleScan(v, "manual", "manual");
+};
+
+/* ============================================================
+   8) 照合ログ（端末内のみ / 患者情報なし / 最大2000件）
+   ============================================================ */
+const LOG_KEY = "casschk_log_v2", LOG_MAX = 2000;
+
+function loadLog(){
+  try{ const a = JSON.parse(localStorage.getItem(LOG_KEY)); return Array.isArray(a) ? a : []; }
+  catch(e){ return []; }
+}
+function saveLog(a){
+  try{ localStorage.setItem(LOG_KEY, JSON.stringify(a.slice(-LOG_MAX))); }catch(e){}
+}
+function addLog(rec){
+  const a = loadLog(); a.push(rec); saveLog(a); return rec.id;
+}
+function updateLogClass(id, k){
+  const a = loadLog();
+  for(let i=a.length-1;i>=0;i--){ if(a[i].id===id){ a[i].k = k; break; } }
+  saveLog(a);
+}
+
+window.openLogModal = function(){
+  const a = loadLog();
+  const today = new Date().toLocaleDateString("ja-JP");
+  let okT=0, ngT=0;
+  for(const r of a){
+    const d = new Date(r.t).toLocaleDateString("ja-JP");
+    if(d===today){ if(r.r==="OK") okT++; else ngT++; }
+  }
+  document.getElementById("lsTotal").textContent = a.length;
+  document.getElementById("lsOkToday").textContent = okT;
+  document.getElementById("lsNgToday").textContent = ngT;
+  openModal("logModal");
+};
+
+window.exportCsv = function(){
+  const a = loadLog();
+  if(!a.length){ showToast("記録が ありません"); return; }
+  const esc = (s) => '"' + String(s==null?"":s).replace(/"/g,'""') + '"';
+  const head = ["日時","結果","薬GTIN","カセット名","カセットGTIN数","入力","NG分類","アプリ版"];
+  const rows = a.map(r => [
+    new Date(r.t).toLocaleString("ja-JP"), r.r, r.d, r.c, r.n, r.m, r.k, r.v
+  ].map(esc).join(","));
+  const csv = "\uFEFF" + head.map(esc).join(",") + "\r\n" + rows.join("\r\n");
+  const blob = new Blob([csv], {type:"text/csv;charset=utf-8;"});
+  const aTag = document.createElement("a");
+  aTag.download = "casschk_log_" + new Date().toISOString().slice(0,10) + ".csv";
+  aTag.href = URL.createObjectURL(blob);
+  document.body.appendChild(aTag); aTag.click();
+  setTimeout(()=>{ URL.revokeObjectURL(aTag.href); aTag.remove(); }, 500);
+};
+
+window.clearLog = function(){
+  if(!window.confirm("記録を全部消します。CSVで保存しましたか？\n（この操作は元に戻せません）")) return;
+  try{ localStorage.removeItem(LOG_KEY); }catch(e){}
+  openLogModal();
+  showToast("記録を消しました");
+};
+
+/* ============================================================
+   9) 音 & 振動
+   ============================================================ */
+let audioCtx=null;
+function ensureAudio(){ if(!audioCtx){ try{ audioCtx=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} }
+  if(audioCtx && audioCtx.state==="suspended") audioCtx.resume(); return audioCtx; }
+function tone(freq,dur,type,when,gain){ const ctx=ensureAudio(); if(!ctx) return;
+  const o=ctx.createOscillator(), g=ctx.createGain(); o.type=type||"sine"; o.frequency.value=freq;
+  o.connect(g); g.connect(ctx.destination); const t=ctx.currentTime+(when||0);
+  g.gain.setValueAtTime(0.0001,t); g.gain.exponentialRampToValueAtTime(gain||0.2,t+0.01); g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  o.start(t); o.stop(t+dur+0.02); }
+function soundSuccess(){
+  for(let set=0; set<3; set++){
+    const base = set * 1.45;
+    tone(1046,0.11,"sine",base+0.00,0.20);
+    tone(784, 0.13,"sine",base+0.15,0.20);
+    tone(1046,0.11,"sine",base+0.34,0.20);
+    tone(784, 0.13,"sine",base+0.49,0.20);
+    tone(1046,0.11,"sine",base+0.68,0.20);
+    tone(784, 0.42,"sine",base+0.83,0.22);
+  }
+}
+function soundError(){
+  for(let set=0; set<3; set++){
+    const base = set * 1.35;
+    tone(145,0.28,"square",base+0.00,0.28);
+    tone(120,0.28,"square",base+0.42,0.28);
+    tone(95, 0.40,"square",base+0.84,0.30);
+  }
+}
+function soundShort(){ tone(1000,0.06,"sine",0,0.15); }
+function soundDup(){ tone(420,0.10,"sine",0,0.18); tone(420,0.10,"sine",0.16,0.18); }
+
+/* ============================================================
+   10) 補助
+   ============================================================ */
+function showError(msg){ const b=document.getElementById("errorBanner"); b.textContent="⚠ "+msg; b.classList.add("show"); }
+window.openModal=function(id){ document.getElementById(id).classList.add("show"); };
+window.closeModal=function(id){ document.getElementById(id).classList.remove("show"); };
+function escapeHtml(s){ return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+let toastTimer=null;
+function showToast(msg){
+  const t=document.getElementById("toast"); t.textContent=msg; t.classList.add("show");
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove("show"), 2200);
+}
+
+/* 版情報（追跡可能性のため。更新時はここと sw.js の CACHE 名を変える） */
+const APP_VERSION = "簡易版 v2.0（2026-07-04）";
+
+/* ============================================================
+   起動
+   ============================================================ */
+(async function init(){
+  await initEngine(); setPhase("idle");
+  document.getElementById("aboutVersion").textContent = APP_VERSION;
+  document.getElementById("manualInput").addEventListener("keydown",(e)=>{ if(e.key==="Enter"){ e.preventDefault(); applyManual(); } });
+  // Service Worker（オフラインキャッシュ）。file:// 等では黙って無効。
+  if("serviceWorker" in navigator && location.protocol.startsWith("http")){
+    try{ navigator.serviceWorker.register("./sw.js"); }catch(e){}
+  }
+})();
+</script>
+</body>
+</html>
